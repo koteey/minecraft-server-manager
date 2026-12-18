@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.exe
+*.zip
+
+# Local server data & user configs
+servers/
+worlds/
+backups/
+temp/
+icons/
+server_config.json
+appearance_config.json
