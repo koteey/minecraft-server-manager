@@ -1373,6 +1373,9 @@ class MinecraftManagerFletApp:
                             "online-mode": "true" if cfg["online_mode"] else "false",
                         },
                     )
+            if self.backend.is_server_running():
+                self.backend.send_command(f"difficulty {cfg['difficulty']}")
+                self.backend.send_command(f"defaultgamemode {cfg['gamemode']}")
             self.addr_badge.content.value = f"IP: {cfg['server_ip']}:{cfg['server_port']}"
             self.net_port_tf.value = str(cfg["server_port"])
             self.page.update()
