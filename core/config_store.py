@@ -97,6 +97,12 @@ DEFAULT_CONFIG = {
     "curseforge_api_key": "",
     "selected_core": "",
     "selected_version": "",
+    "tg_enabled": False,
+    "tg_bot_token": "",
+    "tg_chat_id": "",
+    "tg_use_premium_emoji": True,
+    "tg_use_proxy": False,
+    "tg_http_proxy": "",
 }
 
 DEFAULT_APPEARANCE = {

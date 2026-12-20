@@ -39,6 +39,9 @@ class ServerBackend:
 
         self.server_process: Optional[subprocess.Popen] = None
         self.server_running = False
+        self.server_state = "stopped"  # stopped | starting | running | restarting | crashed
+        self.stop_requested = False
+        self.online_players: dict[str, str] = {}
         self.console_lines: list[str] = []
         self.last_run_logs: list[str] = []
 
@@ -224,12 +227,34 @@ class ServerBackend:
         jars = [f for f in os.listdir(server_dir) if f.endswith('.jar')]
         return jars[0] if jars else None
 
+    @staticmethod
+    def decode_console_bytes(raw: bytes) -> str:
+        """Decode Java process stdout bytes cleanly (UTF-8, CP1251, or CP866)."""
+        try:
+            return raw.decode('utf-8').strip()
+        except UnicodeDecodeError:
+            pass
+        if os.name != 'nt':
+            return raw.decode('utf-8', errors='replace').strip()
+        text_1251 = raw.decode('cp1251', errors='replace')
+        text_866 = raw.decode('cp866', errors='replace')
+
+        def _score(s: str) -> int:
+            cyr = len(re.findall(r'[а-яА-ЯёЁ]', s))
+            box = len(re.findall(r'[\u2500-\u257f]', s))
+            return cyr - box * 3
+
+        chosen = text_1251 if _score(text_1251) >= _score(text_866) else text_866
+        return chosen.strip()
+
     def start_server(
         self,
         version: str,
         core_name: str,
         on_line: Callable[[str], None],
-        on_exit: Callable[[], None],
+        on_exit: Callable[[bool], None],
+        on_ready: Optional[Callable[[], None]] = None,
+        on_players_changed: Optional[Callable[[], None]] = None,
     ) -> tuple[bool, str]:
         if self.is_server_running():
             return False, "Сервер уже работает!"
@@ -256,12 +281,22 @@ class ServerBackend:
         java_args = self.config.get(
             'java_args', "-Xmx2G -Xms1G -XX:+UseG1GC -Dfile.encoding=UTF-8"
         ).strip()
+        extra_enc = []
+        if "-Dfile.encoding=" not in java_args:
+            extra_enc.append("-Dfile.encoding=UTF-8")
+        if "-Dstdout.encoding=" not in java_args:
+            extra_enc.append("-Dstdout.encoding=UTF-8")
+        if "-Dstderr.encoding=" not in java_args:
+            extra_enc.append("-Dstderr.encoding=UTF-8")
+
         jar_path = os.path.join(server_dir, jar_file)
-        cmd = ['java'] + java_args.split() + ['-jar', jar_path, '--nogui']
-        encoding = 'cp866' if os.name == 'nt' else 'utf-8'
+        cmd = ['java'] + java_args.split() + extra_enc + ['-jar', jar_path, '--nogui']
 
         try:
             self.last_run_logs = []
+            self.online_players.clear()
+            self.stop_requested = False
+            self.server_state = "starting"
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == 'nt' else 0
             self.server_process = subprocess.Popen(
                 cmd,
@@ -277,32 +312,52 @@ class ServerBackend:
             self.server_running = True
 
             def _reader():
+                ready_fired = False
+                clean_stop_seen = False
                 try:
                     while True:
                         raw = self.server_process.stdout.readline()
                         if not raw:
                             break
-                        try:
-                            line = raw.decode('utf-8').strip()
-                        except UnicodeDecodeError:
-                            line = raw.decode(encoding, errors='replace').strip()
+                        line = self.decode_console_bytes(raw)
                         # Убираем ANSI escape-последовательности цветов
                         line = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', line)
                         self.console_lines.append(line)
                         if len(self.console_lines) > 1000:
                             self.console_lines = self.console_lines[-1000:]
                         self.last_run_logs.append(line)
+
+                        if not ready_fired and "Done (" in line:
+                            ready_fired = True
+                            self.server_state = "running"
+                            if on_ready:
+                                on_ready()
+
+                        if "Stopping the server" in line or "Closing Server" in line:
+                            clean_stop_seen = True
+
+                        if self._update_players_from_line(line) and on_players_changed:
+                            on_players_changed()
+
                         on_line(line)
                 finally:
+                    exit_code = self.server_process.poll() if self.server_process else 0
                     self.server_running = False
                     self.server_process = None
-                    on_exit()
+                    self.online_players.clear()
+                    crashed = (not self.stop_requested) and (not clean_stop_seen) and (exit_code not in (0, None) or not ready_fired)
+                    if self.server_state != "restarting":
+                        self.server_state = "crashed" if crashed else "stopped"
+                    if on_players_changed:
+                        on_players_changed()
+                    on_exit(crashed)
 
             threading.Thread(target=_reader, daemon=True).start()
             return True, "Сервер запускается..."
         except Exception as e:
             self.server_running = False
             self.server_process = None
+            self.server_state = "crashed"
             return False, f"Ошибка запуска Java: {e}"
 
     def send_command(self, command: str) -> bool:
@@ -334,6 +389,7 @@ class ServerBackend:
                 on_done()
             return
 
+        self.stop_requested = True
         self.send_command("stop")
 
         def _wait():
@@ -439,7 +495,62 @@ class ServerBackend:
 
     # ==================== PLAYERS ====================
 
+    def _update_players_from_line(self, line: str) -> bool:
+        """Track live player joins/leaves and /list output from console lines."""
+        clean = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', line)
+        clean = re.sub(r'§[0-9a-fk-or]', '', clean)
+
+        m_join = re.search(
+            r':\s*([A-Za-z0-9_]{1,16})(?:\[/\S+\])?\s+(?:logged in with entity id|joined the game)',
+            clean,
+        )
+        if m_join:
+            name = m_join.group(1)
+            self.online_players[name.lower()] = name
+            return True
+
+        m_leave = re.search(
+            r':\s*([A-Za-z0-9_]{1,16})\s+(?:lost connection:|left the game)',
+            clean,
+        )
+        if m_leave:
+            name = m_leave.group(1)
+            self.online_players.pop(name.lower(), None)
+            return True
+
+        if "players online:" in clean.lower():
+            tail = clean.split(":", 3)[-1] if clean.count(":") >= 3 else clean.rsplit(":", 1)[-1]
+            parsed: dict[str, str] = {}
+            for entry in tail.split(","):
+                tokens = re.sub(r'\[[^\]]*\]', '', entry).strip().split()
+                if tokens and re.match(r'^[a-zA-Z0-9_]{1,16}$', tokens[-1]):
+                    name = tokens[-1]
+                    parsed[name.lower()] = name
+            self.online_players = parsed
+            return True
+
+        return False
+
+    def get_online_players(self, version: str) -> list[tuple[str, bool]]:
+        players_found = sorted(self.online_players.values(), key=str.lower)
+        ops = set()
+        if version:
+            server_dir = os.path.join(self.servers_dir, version)
+            ops_json = os.path.join(server_dir, "ops.json")
+            if os.path.exists(ops_json):
+                try:
+                    with open(ops_json, 'r', encoding='utf-8') as f:
+                        for item in json.load(f):
+                            if isinstance(item, dict) and 'name' in item:
+                                ops.add(item['name'])
+                except Exception:
+                    pass
+        return [(p, p in ops) for p in players_found]
+
     def parse_players_from_console(self, version: str) -> list[tuple[str, bool]]:
+        if self.online_players:
+            return self.get_online_players(version)
+
         players_found = []
         for line in reversed(self.console_lines[-50:]):
             clean = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', line)
@@ -450,14 +561,13 @@ class ServerBackend:
             if "players online:" in low:
                 tail = clean.split(":", 3)[-1] if clean.count(":") >= 3 else clean.rsplit(":", 1)[-1]
                 for entry in tail.split(","):
-                    # Убираем возможные [Prefix] перед ником
                     tokens = re.sub(r'\[[^\]]*\]', '', entry).strip().split()
                     if tokens and re.match(r'^[a-zA-Z0-9_]{1,16}$', tokens[-1]):
                         players_found.append(tokens[-1])
                 break
 
-            # Формат Essentials: "[18:58:02 INFO]: default: [Creator] Components" или "Игроки онлайн..."
-            if re.search(r'\b(default|online)\s*:', low) and "players online" not in low:
+            # Формат Essentials: "[18:58:02 INFO]: default: [Creator] Components" или другие группы
+            if re.search(r':\s*[A-Za-z0-9_А-Яа-я-]+\s*:', clean) and "players online" not in low and "игроки онлайн" not in low:
                 tail = clean.rsplit(":", 1)[-1]
                 for entry in tail.split(","):
                     tokens = re.sub(r'\[[^\]]*\]', '', entry).strip().split()
@@ -467,16 +577,17 @@ class ServerBackend:
                     break
 
         ops = set()
-        server_dir = os.path.join(self.servers_dir, version)
-        ops_json = os.path.join(server_dir, "ops.json")
-        if os.path.exists(ops_json):
-            try:
-                with open(ops_json, 'r', encoding='utf-8') as f:
-                    for item in json.load(f):
-                        if isinstance(item, dict) and 'name' in item:
-                            ops.add(item['name'])
-            except Exception:
-                pass
+        if version:
+            server_dir = os.path.join(self.servers_dir, version)
+            ops_json = os.path.join(server_dir, "ops.json")
+            if os.path.exists(ops_json):
+                try:
+                    with open(ops_json, 'r', encoding='utf-8') as f:
+                        for item in json.load(f):
+                            if isinstance(item, dict) and 'name' in item:
+                                ops.add(item['name'])
+                except Exception:
+                    pass
         return [(p, p in ops) for p in players_found]
 
     # ==================== WORLDS ====================

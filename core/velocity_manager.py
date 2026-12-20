@@ -169,6 +169,28 @@ class VelocityManager:
         with open(self.secret_path, "w", encoding="utf-8") as f:
             f.write(secret.strip())
 
+    def sync_secret_to_linked_servers(self, secret: str):
+        """Update proxies.velocity.secret in paper-global.yml for any local server with Velocity enabled."""
+        servers_dir = self.backend.servers_dir
+        if not os.path.isdir(servers_dir):
+            return
+        for entry in os.listdir(servers_dir):
+            if entry == "velocity":
+                continue
+            pg_path = os.path.join(servers_dir, entry, "config", "paper-global.yml")
+            if not os.path.isfile(pg_path):
+                continue
+            try:
+                with open(pg_path, "r", encoding="utf-8") as f:
+                    pdata = yaml.safe_load(f) or {}
+                vel = pdata.get("proxies", {}).get("velocity")
+                if isinstance(vel, dict) and vel.get("enabled") is True and vel.get("secret") != secret:
+                    vel["secret"] = secret
+                    with open(pg_path, "w", encoding="utf-8") as f:
+                        yaml.safe_dump(pdata, f, allow_unicode=True, sort_keys=False)
+            except Exception:
+                pass
+
     def ensure_default_files(self):
         """Create forwarding.secret and velocity.toml if missing."""
         os.makedirs(self.velocity_dir, exist_ok=True)
@@ -244,6 +266,7 @@ class VelocityManager:
         if not secret:
             secret = self.get_secret() or self._random_secret()
         self.set_secret(secret)
+        self.sync_secret_to_linked_servers(secret)
 
         bind = self._toml_escape(settings.get("bind", "0.0.0.0:25577").strip() or "0.0.0.0:25577")
         motd = self._toml_escape(settings.get("motd", "<#09add3>Velocity Proxy Server"))
@@ -429,8 +452,11 @@ class VelocityManager:
             return False, "Velocity уже запущен!"
 
         self.ensure_default_files()
-        cmd = ["java"] + java_args.split() + ["-jar", self.jar_path]
-        encoding = "cp866" if os.name == "nt" else "utf-8"
+        cmd = (
+            ["java"]
+            + java_args.split()
+            + ["-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", "-jar", self.jar_path]
+        )
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
         try:
@@ -454,10 +480,7 @@ class VelocityManager:
                         raw = self.process.stdout.readline()
                         if not raw:
                             break
-                        try:
-                            line = raw.decode("utf-8").strip()
-                        except UnicodeDecodeError:
-                            line = raw.decode(encoding, errors="replace").strip()
+                        line = self.backend.decode_console_bytes(raw)
                         line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
                         self.logs.append(line)
                         if len(self.logs) > 500:

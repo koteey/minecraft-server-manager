@@ -10,6 +10,7 @@ import flet as ft
 from core.config_store import ConfigStore
 from core.mod_browser import ModBrowserService
 from core.server_backend import ServerBackend
+from core.telegram_watchdog import TelegramWatchdog
 from core.velocity_manager import FALLBACK_VELOCITY_VERSIONS, VelocityManager
 from ui.mod_browser_view import ModBrowserView
 from ui.world_dialog import open_create_world_dialog
@@ -23,6 +24,7 @@ class MinecraftManagerFletApp:
         self.store = ConfigStore(base_dir)
         self.backend = ServerBackend(self.store)
         self.velocity = VelocityManager(self.backend)
+        self.tg_watchdog = TelegramWatchdog(self.backend, on_status_change=self._on_tg_status_change)
         self.mod_service = ModBrowserService()
 
         self._configure_page()
@@ -157,6 +159,7 @@ class MinecraftManagerFletApp:
             self._build_network_install_view(),
             self._build_appearance_view(),
             self._build_advanced_view(),
+            self._build_telegram_view(),
         ]
 
         self.content_holder = ft.Container(expand=True, padding=16, content=self.views[0])
@@ -177,6 +180,7 @@ class MinecraftManagerFletApp:
                 ft.NavigationRailDestination(icon=ft.Icons.ROUTER_OUTLINED, selected_icon=ft.Icons.ROUTER, label="Сеть/Ядро"),
                 ft.NavigationRailDestination(icon=ft.Icons.PALETTE_OUTLINED, selected_icon=ft.Icons.PALETTE, label="Внешний вид"),
                 ft.NavigationRailDestination(icon=ft.Icons.SETTINGS_OUTLINED, selected_icon=ft.Icons.SETTINGS, label="Расширенные"),
+                ft.NavigationRailDestination(icon=ft.Icons.SEND_OUTLINED, selected_icon=ft.Icons.SEND, label="Telegram"),
             ],
         )
 
@@ -914,9 +918,9 @@ class MinecraftManagerFletApp:
         )
         self.vel_online_sw = ft.Switch(label="Online-mode (Лицензия)", value=vcfg["online_mode"])
         self.vel_secret_tf = ft.TextField(
-            label="Forwarding Secret",
+            label="Forwarding Secret (общий ключ сетки)",
             value=vcfg.get("secret", ""),
-            width=210,
+            width=250,
         )
         self.vel_motd_tf = ft.TextField(
             label="MOTD прокси",
@@ -996,6 +1000,11 @@ class MinecraftManagerFletApp:
                                 self.vel_bind_tf,
                                 self.vel_fwd_dd,
                                 self.vel_secret_tf,
+                                ft.IconButton(
+                                    icon=ft.Icons.CONTENT_COPY,
+                                    tooltip="Копировать secret",
+                                    on_click=self._copy_velocity_secret,
+                                ),
                                 ft.IconButton(
                                     icon=ft.Icons.REFRESH,
                                     tooltip="Сгенерировать новый secret",
@@ -1194,6 +1203,133 @@ class MinecraftManagerFletApp:
             ],
         )
 
+    # ==================== 10. TELEGRAM WATCHDOG ====================
+
+    def _build_telegram_view(self):
+        cfg = self.backend.config
+        self.tg_status_text = ft.Text(
+            f"Статус: {self.tg_watchdog.status_text}",
+            size=13,
+            color=ft.Colors.AMBER_300,
+        )
+        self.tg_enabled_sw = ft.Switch(
+            label="Включить Watchdog-бота",
+            value=bool(cfg.get("tg_enabled", False)),
+        )
+        self.tg_token_tf = ft.TextField(
+            label="Bot Token (от @BotFather)",
+            value=str(cfg.get("tg_bot_token", "")),
+            password=True,
+            can_reveal_password=True,
+        )
+        self.tg_chat_tf = ft.TextField(
+            label="ID группы / чата (например: -1001234567890)",
+            value=str(cfg.get("tg_chat_id", "")),
+        )
+        self.tg_prem_sw = ft.Switch(
+            label="Премиум-эмодзи (<tg-emoji>)",
+            value=bool(cfg.get("tg_use_premium_emoji", True)),
+        )
+        self.tg_proxy_cb = ft.Checkbox(
+            label="Использовать proxy",
+            value=bool(cfg.get("tg_use_proxy", False)),
+            on_change=self._on_tg_proxy_toggle,
+        )
+        self.tg_proxy_tf = ft.TextField(
+            label="HTTP Proxy (например: http://127.0.0.1:8080 или http://user:pass@ip:port)",
+            value=str(cfg.get("tg_http_proxy", "")),
+            visible=bool(cfg.get("tg_use_proxy", False)),
+        )
+
+        return ft.Column(
+            scroll=ft.ScrollMode.AUTO,
+            spacing=12,
+            controls=[
+                ft.Card(
+                    content=ft.Container(
+                        padding=16,
+                        content=ft.Column(
+                            spacing=12,
+                            controls=[
+                                ft.Row(
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    controls=[
+                                        ft.Row(
+                                            spacing=8,
+                                            controls=[
+                                                ft.Icon(ft.Icons.SEND, color=ft.Colors.LIGHT_BLUE_300),
+                                                ft.Text("Telegram Watchdog Бот", size=16, weight=ft.FontWeight.BOLD),
+                                            ],
+                                        ),
+                                        self.tg_status_text,
+                                    ],
+                                ),
+                                self.tg_enabled_sw,
+                                self.tg_token_tf,
+                                self.tg_chat_tf,
+                                self.tg_prem_sw,
+                                self.tg_proxy_cb,
+                                self.tg_proxy_tf,
+                                ft.Row(
+                                    spacing=10,
+                                    controls=[
+                                        ft.FilledButton(
+                                            "Сохранить и применить",
+                                            icon=ft.Icons.SAVE,
+                                            on_click=self._save_telegram_settings,
+                                        ),
+                                        ft.OutlinedButton(
+                                            "Отправить тест",
+                                            icon=ft.Icons.MARK_CHAT_READ,
+                                            on_click=self._test_telegram_msg,
+                                        ),
+                                    ],
+                                ),
+                                ft.Divider(height=1),
+                                ft.Text("Команды бота в группе:", size=13, weight=ft.FontWeight.W_600),
+                                ft.Text(
+                                    "/status — текущее состояние сервера и онлайн\n"
+                                    "/players — список игроков онлайн\n"
+                                    "Автоматически: запуск, остановка, перезагрузка и краш сервера.",
+                                    size=12,
+                                    color=ft.Colors.GREY_400,
+                                ),
+                            ],
+                        ),
+                    )
+                )
+            ],
+        )
+
+    def _on_tg_proxy_toggle(self, _e):
+        self.tg_proxy_tf.visible = bool(self.tg_proxy_cb.value)
+        self.page.update()
+
+    def _on_tg_status_change(self, text: str):
+        if hasattr(self, "tg_status_text"):
+            self.tg_status_text.value = f"Статус: {text}"
+            try:
+                self.page.update()
+            except Exception:
+                pass
+
+    def _save_telegram_settings(self, _e):
+        cfg = self.backend.config
+        cfg["tg_enabled"] = bool(self.tg_enabled_sw.value)
+        cfg["tg_bot_token"] = (self.tg_token_tf.value or "").strip()
+        cfg["tg_chat_id"] = (self.tg_chat_tf.value or "").strip()
+        cfg["tg_use_premium_emoji"] = bool(self.tg_prem_sw.value)
+        cfg["tg_use_proxy"] = bool(self.tg_proxy_cb.value)
+        cfg["tg_http_proxy"] = (self.tg_proxy_tf.value or "").strip()
+        self.store.save_config()
+        self.tg_watchdog.start()
+        self.notify("Настройки Telegram-бота сохранены!")
+
+    def _test_telegram_msg(self, _e):
+        self._save_telegram_settings(None)
+        ok, msg = self.tg_watchdog.send_message(self.tg_watchdog.format_status_message())
+        self.notify("Тестовое сообщение отправлено!" if ok else f"Ошибка Telegram: {msg}", error=not ok)
+
     # ==================== SYNC & ACTIONS ====================
 
     def _sync_initial_state(self):
@@ -1201,6 +1337,7 @@ class MinecraftManagerFletApp:
         self.refresh_worlds()
         self.refresh_installed_addons()
         threading.Thread(target=self._load_velocity_versions_bg, daemon=True).start()
+        self.tg_watchdog.start()
 
     def _load_velocity_versions_bg(self):
         versions = self.velocity.fetch_versions()
@@ -1302,11 +1439,26 @@ class MinecraftManagerFletApp:
         self.page.update()
 
     def _start_server(self, _e):
+        def _on_exit(crashed: bool):
+            if self.backend.server_state == "restarting":
+                return
+            self._set_status("Крашнулся" if crashed else "Остановлен", ft.Colors.RED_900, "stopped")
+            self._render_players([])
+            self.tg_watchdog.notify_state("crashed" if crashed else "stopped")
+
+        def _on_ready():
+            self.tg_watchdog.notify_state("started")
+
+        def _on_players_changed():
+            self._render_players(self.backend.get_online_players(self._version()))
+
         ok, msg = self.backend.start_server(
             self._version(),
             self._core(),
             on_line=self._append_console,
-            on_exit=lambda: self._set_status("Остановлен", ft.Colors.RED_900, "stopped"),
+            on_exit=_on_exit,
+            on_ready=_on_ready,
+            on_players_changed=_on_players_changed,
         )
         if ok:
             self._set_status("Запущен", ft.Colors.GREEN_800, "running")
@@ -1325,6 +1477,8 @@ class MinecraftManagerFletApp:
 
     def _restart_server(self, _e):
         if self.backend.is_server_running():
+            self.backend.server_state = "restarting"
+            self.tg_watchdog.notify_state("restarting")
             self._set_status("Перезапуск...", ft.Colors.AMBER_800, "stopping")
 
             def _after_stop():
@@ -1401,16 +1555,18 @@ class MinecraftManagerFletApp:
         self.page.update()
 
     def _refresh_players(self, _e):
-        self.players_list.controls.clear()
         if not self.backend.is_server_running():
+            self.players_list.controls.clear()
             self.players_list.controls.append(ft.Text("Сервер не запущен", color=ft.Colors.GREY_400))
             self.page.update()
             return
-        # Используем minecraft:list, чтобы Essentials не перехватывал вывод
+        # Сразу показываем актуальный live-список (по событиям входа/выхода)
+        self._render_players(self.backend.get_online_players(self._version()))
+        # И дополнительно запрашиваем minecraft:list для сверки
         self.backend.send_command("minecraft:list")
 
         def _delayed():
-            time.sleep(0.9)
+            time.sleep(0.7)
             players = self.backend.parse_players_from_console(self._version())
             self._render_players(players)
 
@@ -2091,6 +2247,12 @@ class MinecraftManagerFletApp:
                 )
             )
 
+    def _copy_velocity_secret(self, _e):
+        secret = (self.vel_secret_tf.value or "").strip()
+        if secret:
+            self.page.set_clipboard(secret)
+            self.notify("Forwarding Secret скопирован!")
+
     def _regen_velocity_secret(self, _e):
         self.vel_secret_tf.value = self.velocity._random_secret()
         self.page.update()
@@ -2104,7 +2266,7 @@ class MinecraftManagerFletApp:
 
     def _add_velocity_server(self, _e):
         name = (self.vel_srv_name_tf.value or "").strip()
-        addr = (self.vel_srv_addr_tf.value or "").strip()
+        addr = (self.vel_srv_addr_tf.value or "").strip().strip("'\"")
         if not name or not addr:
             self.notify("Укажите имя сервера и адрес IP:Порт!", error=True)
             return
